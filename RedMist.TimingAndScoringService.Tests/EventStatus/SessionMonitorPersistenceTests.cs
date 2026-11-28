@@ -157,20 +157,203 @@ public class SessionMonitorPersistenceTests
     }
 
     /// <summary>
-    /// The field being registered is enough to be worth keeping: an entry list with no positions is
-    /// a session where the cars were entered but never took to the track, not a phantom.
+    /// An entry list with no positions is kept when the session saw a flag: the cars were entered
+    /// and the session was run, even if nothing was timed.
     /// </summary>
     [TestMethod]
     [Timeout(30_000)]
-    public async Task PersistFinishedSession_ForASessionWithEntriesButNoPositions_WritesTheResults()
+    public async Task PersistFinishedSession_ForASessionWithEntriesAndAFlagButNoPositions_WritesTheResults()
     {
         var harness = await CreateHarnessAsync();
 
-        var saved = harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 0, entries: 4)));
+        var saved = harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 0, entries: 4, flags: 1)));
 
         Assert.IsTrue(saved);
         await using var db = harness.CreateDb();
         Assert.HasCount(4, db.SessionResults.Single(r => r.SessionId == SessionId).SessionState!.EventEntries);
+    }
+
+    /// <summary>
+    /// The scratch run is picked up like any other session, and the relay's cached data set rebuilds
+    /// the whole field on it straight away - names and numbers, no laps, no flags. That is what put
+    /// an empty "Sunday" result on a Saturday session, so a field alone is not enough to be kept.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_ForAScratchRunWithAFieldButNoLapsOrFlags_WritesNoResults()
+    {
+        var harness = await CreateHarnessAsync(controlLogEntries: 6);
+        await SeedResultsForTheSessionThatRanAsync(harness, controlLogEntries: 2);
+
+        var saved = harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 39, entries: 39, laps: 0)));
+
+        Assert.IsTrue(saved, "There was nothing to write, which is not a failure to write it.");
+        await using var db = harness.CreateDb();
+        Assert.IsEmpty(db.SessionResults.Where(r => r.SessionId == SessionId), "A field that never ran is not a result.");
+        Assert.HasCount(6, db.SessionResults.Single(r => r.SessionId == RanSessionId).ControlLogs,
+            "The fresher control log still goes to the session that ran.");
+        Assert.IsNotNull(db.Sessions.Single(s => s.Id == SessionId).EndTime, "The row is still retired.");
+    }
+
+    /// <summary>
+    /// A practice session whose transponders never produced a lap still ran under the flags, so it
+    /// keeps its results; only a session with neither laps nor flags is taken for a scratch run.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_ForASessionWithFlagsButNoLaps_WritesTheResults()
+    {
+        var harness = await CreateHarnessAsync();
+
+        var saved = harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 10, entries: 10, flags: 1, laps: 0)));
+
+        Assert.IsTrue(saved);
+        await using var db = harness.CreateDb();
+        Assert.HasCount(10, db.SessionResults.Single(r => r.SessionId == SessionId).SessionState!.CarPositions);
+    }
+
+    /// <summary>
+    /// The scratch run keeps one run number for the whole event, so it is picked up again at the end
+    /// of every day. A later pickup that only has the field rebuilt from the relay's cache matches the
+    /// earlier results on every count, and used to replace them with an empty field.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_ForALaplessSnapshotWithTheSameField_KeepsTheResultsThatHaveLaps()
+    {
+        var harness = await CreateHarnessAsync();
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 39, entries: 39, laps: 260)));
+
+        var saved = harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 39, entries: 39, laps: 0)));
+
+        Assert.IsTrue(saved);
+        await using var db = harness.CreateDb();
+        var result = db.SessionResults.Single(r => r.SessionId == SessionId);
+        Assert.IsTrue(result.SessionState!.CarPositions.All(c => c.LastLapCompleted == 260), "The results with laps have to stand.");
+    }
+
+    /// <summary>
+    /// A run picked up again after its checkered flag is rebuilt with the laps but without the
+    /// flags, so one more lap must not trade the saved flags away.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_WithMoreLapsButLostFlags_KeepsTheSavedResults()
+    {
+        var harness = await CreateHarnessAsync();
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 30, entries: 30, flags: 12, laps: 200)));
+
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 30, entries: 30, flags: 0, laps: 201)));
+
+        await using var db = harness.CreateDb();
+        Assert.HasCount(12, db.SessionResults.Single(r => r.SessionId == SessionId).SessionState!.FlagDurations);
+    }
+
+    /// <summary>
+    /// A snapshot that got less far never replaces saved results, even with the same field.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_WithFewerLaps_KeepsTheSavedResults()
+    {
+        var harness = await CreateHarnessAsync();
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 30, entries: 30, flags: 4, laps: 200)));
+
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 30, entries: 30, flags: 4, laps: 199)));
+
+        await using var db = harness.CreateDb();
+        Assert.IsTrue(db.SessionResults.Single(r => r.SessionId == SessionId).SessionState!.CarPositions.All(c => c.LastLapCompleted == 200));
+    }
+
+    /// <summary>With the laps level, the counts still decide it.</summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_WithTheSameLapsButFewerFlags_KeepsTheSavedResults()
+    {
+        var harness = await CreateHarnessAsync();
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 30, entries: 30, flags: 4, laps: 200)));
+
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 30, entries: 30, flags: 1, laps: 200)));
+
+        await using var db = harness.CreateDb();
+        Assert.HasCount(4, db.SessionResults.Single(r => r.SessionId == SessionId).SessionState!.FlagDurations);
+    }
+
+    /// <summary>
+    /// An event that already has an empty scratch-run result from before this guard keeps picking
+    /// the run up again. Those pickups must hand the control log to the session that ran rather
+    /// than keep it on the empty result.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_ForAScratchRunWithAnEmptySavedResult_CarriesTheControlLogToTheSessionThatRan()
+    {
+        var harness = await CreateHarnessAsync(controlLogEntries: 6);
+        await SeedResultsForTheSessionThatRanAsync(harness, controlLogEntries: 2);
+        await using (var seed = harness.CreateDb())
+        {
+            seed.SessionResults.Add(new RedMist.Database.Models.SessionResult
+            {
+                EventId = EventId,
+                SessionId = SessionId,
+                // Later than the session that ran, so it would be the one picked if it were not excluded.
+                Start = new DateTime(2026, 4, 27, 8, 0, 0, DateTimeKind.Utc),
+                SessionState = StateWith(cars: 39, entries: 39, laps: 0),
+                ControlLogs = [],
+            });
+            await seed.SaveChangesAsync(TestContext.CancellationToken);
+        }
+
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 39, entries: 39, laps: 0)));
+
+        await using var db = harness.CreateDb();
+        Assert.HasCount(6, db.SessionResults.Single(r => r.SessionId == RanSessionId).ControlLogs);
+        Assert.IsEmpty(db.SessionResults.Single(r => r.SessionId == SessionId).ControlLogs);
+    }
+
+    /// <summary>A saved result with no state at all is repaired by any state that ran.</summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_OverASavedResultWithNoState_ReplacesIt()
+    {
+        var harness = await CreateHarnessAsync();
+        await using (var seed = harness.CreateDb())
+        {
+            seed.SessionResults.Add(new RedMist.Database.Models.SessionResult
+            {
+                EventId = EventId,
+                SessionId = SessionId,
+                Start = new DateTime(2026, 4, 26, 9, 0, 0, DateTimeKind.Utc),
+                SessionState = null,
+                ControlLogs = [],
+            });
+            await seed.SaveChangesAsync(TestContext.CancellationToken);
+        }
+
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 3, entries: 3)));
+
+        await using var db = harness.CreateDb();
+        Assert.HasCount(3, db.SessionResults.Single(r => r.SessionId == SessionId).SessionState!.CarPositions);
+    }
+
+    /// <summary>
+    /// A session only moves forward, so a snapshot that got further replaces one taken at the start
+    /// even when a car has since dropped out of the feed. Otherwise the starting grid, written out
+    /// first, outlives the finished race.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PersistFinishedSession_ForAFinishedRaceOverTheStartingGrid_ReplacesItDespiteAMissingCar()
+    {
+        var harness = await CreateHarnessAsync();
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 32, entries: 32, flags: 1, laps: 0)));
+
+        harness.Monitor.CallPersist(new SessionMonitor.FinishedSession(SessionId, StateWith(cars: 31, entries: 32, flags: 12, laps: 200)));
+
+        await using var db = harness.CreateDb();
+        var result = db.SessionResults.Single(r => r.SessionId == SessionId);
+        Assert.HasCount(31, result.SessionState!.CarPositions, "The finished race should have replaced the grid.");
+        Assert.IsTrue(result.SessionState.CarPositions.All(c => c.LastLapCompleted == 200));
     }
 
     /// <summary>
@@ -592,11 +775,15 @@ public class SessionMonitorPersistenceTests
         await db.SaveChangesAsync(TestContext.CancellationToken);
     }
 
-    private static SessionState StateWith(int cars = 0, int entries = 0, int flags = 0) => new()
+    /// <param name="laps">
+    /// The lap each car has completed. Defaults to one, a session that ran; zero is a field that
+    /// never turned a lap, which is what the relay's cached data set rebuilds on a scratch run.
+    /// </param>
+    private static SessionState StateWith(int cars = 0, int entries = 0, int flags = 0, int laps = 1) => new()
     {
         EventId = EventId,
         SessionId = SessionId,
-        CarPositions = [.. Enumerable.Range(0, cars).Select(i => new CarPosition { Number = i.ToString() })],
+        CarPositions = [.. Enumerable.Range(0, cars).Select(i => new CarPosition { Number = i.ToString(), LastLapCompleted = laps })],
         EventEntries = [.. Enumerable.Range(0, entries).Select(i => new EventEntry { Number = i.ToString() })],
         FlagDurations = [.. Enumerable.Range(0, flags).Select(_ => new FlagDuration { Flag = Flags.Green })],
     };

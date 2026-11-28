@@ -550,14 +550,86 @@ public class SessionMonitor : BackgroundService
     /// and writing its results out leaves a second, empty entry beside the real one on the event's
     /// results list.
     ///
-    /// Neither the control log nor the flag durations count towards it. The control log is cached
-    /// per event rather than per session, so a session that saw no cars would still pick up a copy
-    /// of the log belonging to the session that really ran - it is carried over to that session
-    /// instead, by <see cref="CarryControlLogForward"/>. Flags are recorded in their own table, so
-    /// a scratch run that saw a flag change but never a car has nothing of its own to lose.
+    /// Having a field is not enough on its own. The scratch run is picked up like any other session,
+    /// and the relay's cached data set lands immediately behind the session change and rebuilds the
+    /// entry list and the car positions on it - names and numbers, but no laps and no flags. So the
+    /// session also has to show that it actually ran: a car that completed a lap, or a flag that was
+    /// shown during it. A practice session whose transponders never produced a lap still saw the
+    /// flags, so it is kept; a scratch run never sees either.
+    ///
+    /// The control log does not count towards it. It is cached per event rather than per session,
+    /// so a session that never ran would still pick up a copy of the log belonging to the session
+    /// that really ran - it is carried over to that session instead, by
+    /// <see cref="CarryControlLogForward"/>. Flags are recorded in their own table, so a scratch run
+    /// that saw a flag change but never a car has nothing of its own to lose.
     /// </summary>
-    private static bool HasSomethingToShow(SessionState sessionState)
-        => sessionState.CarPositions.Count > 0 || sessionState.EventEntries.Count > 0;
+    private static bool HasSomethingToShow(SessionState? sessionState)
+    {
+        if (sessionState is null)
+            return false;
+
+        if (sessionState.CarPositions.Count == 0 && sessionState.EventEntries.Count == 0)
+            return false;
+
+        return CompletedLaps(sessionState) > 0
+            || sessionState.FlagDurations.Any(f => f.Flag != Flags.Unknown);
+    }
+
+    /// <summary>
+    /// How far the session got, as the laps completed across the whole field. Used to tell a
+    /// snapshot of a session that ran from one of the same field before it ran: the counts of cars
+    /// and entries are the same for both, so they cannot tell them apart.
+    /// </summary>
+    private static long CompletedLaps(SessionState sessionState)
+    {
+        long laps = 0;
+        foreach (var car in sessionState.CarPositions)
+        {
+            if (car.LastLapCompleted > 0)
+                laps += car.LastLapCompleted;
+        }
+        return laps;
+    }
+
+    /// <summary>
+    /// Whether a newer snapshot of a session that already has results should replace them.
+    ///
+    /// The laps completed decide it when they differ: a session only ever moves forward, so the
+    /// snapshot that got further is the more complete one, even if a car has dropped out of the
+    /// feed since the earlier one was taken. Without this a lapless snapshot - the starting grid,
+    /// or a scratch run picked up again on a later day under the same run number - matches a
+    /// finished session on every count and replaces its results with an empty field.
+    ///
+    /// More laps is not enough by itself, though. A session picked up again after its checkered
+    /// flag is rebuilt from the relay's cached data set, which restores the laps but starts the
+    /// flags from nothing, so a car crossing the line once more would otherwise trade the saved
+    /// flags for an extra lap. The newer snapshot must not have lost flags or entries.
+    ///
+    /// A lower lap total never replaces saved results, which means a scorer's correction that
+    /// lands between two write-outs - a removed double passing, say - is not taken. That is
+    /// deliberate: losing a finished race to a snapshot that got less far is the worse failure.
+    ///
+    /// When the laps are level the counts decide it, as before, so that a write which caught a
+    /// half-built state does not replace a full set of results with it.
+    /// </summary>
+    private static bool ShouldReplaceSavedState(SessionState current, SessionState? saved)
+    {
+        if (saved is null)
+            return true;
+
+        var currentLaps = CompletedLaps(current);
+        var savedLaps = CompletedLaps(saved);
+        if (currentLaps != savedLaps)
+        {
+            return currentLaps > savedLaps
+                && current.FlagDurations.Count >= saved.FlagDurations.Count
+                && current.EventEntries.Count >= saved.EventEntries.Count;
+        }
+
+        return current.EventEntries.Count >= saved.EventEntries.Count
+            && current.CarPositions.Count >= saved.CarPositions.Count
+            && current.FlagDurations.Count >= saved.FlagDurations.Count;
+    }
 
     /// <summary>
     /// The event's control log as it currently stands. Throws rather than returning what it has:
@@ -600,8 +672,10 @@ public class SessionMonitor : BackgroundService
             if (controlLogs.Count == 0)
                 return;
 
+            // Never the session handing the log over: it has nothing to show, even where an older
+            // empty result of its own is still on record.
             var latest = db.SessionResults
-                .Where(r => r.EventId == eventId)
+                .Where(r => r.EventId == eventId && r.SessionId != sessionId)
                 .OrderByDescending(r => r.Start)
                 .FirstOrDefault();
             if (latest == null)
@@ -651,11 +725,14 @@ public class SessionMonitor : BackgroundService
                 }
 
                 var existingResult = db.SessionResults.FirstOrDefault(r => r.EventId == eventId && r.SessionId == sessionId);
-                if (existingResult == null && !HasSomethingToShow(sessionState))
+                // A saved result that itself never ran is the same scratch run picked up again - it
+                // keeps one run number for the whole event - so it is treated as having none, rather
+                // than going on taking the fresher control log away from the session that ran.
+                if (!HasSomethingToShow(sessionState) && !HasSomethingToShow(existingResult?.SessionState))
                 {
                     // The session row is still retired above - it existed, and it ended - but there
                     // is nothing to write results for. See HasSomethingToShow.
-                    Logger.LogInformation("Session {sessionId} finished with no cars. Not saving results.", sessionId);
+                    Logger.LogInformation("Session {sessionId} finished without running: no laps and no flags. Not saving results.", sessionId);
                     CarryControlLogForward(db, sessionId);
                     db.SaveChanges();
                     return true;
@@ -671,13 +748,8 @@ public class SessionMonitor : BackgroundService
                 {
                     Logger.LogWarning("Session was already finalized for session {sessionId}. Checking for inconsistencies...", sessionId);
 
-                    // We do not want to overwrite existing data with empty data. Check to see if there is more data to save on
-                    // the latest dataset. This should typically allow for replacing partial session states with more complete ones,
-                    // However it is possible that the finishing car positions are not as accurate if there are additional laps in the
-                    // newer data. This is a trade-off best effort to ensure we do not lose data.
-                    if (sessionState.EventEntries.Count >= existingResult.SessionState?.EventEntries.Count
-                        && sessionState.CarPositions.Count >= existingResult.SessionState?.CarPositions.Count
-                        && sessionState.FlagDurations.Count >= existingResult.SessionState?.FlagDurations.Count)
+                    // We do not want to overwrite existing data with empty data. See ShouldReplaceSavedState.
+                    if (ShouldReplaceSavedState(sessionState, existingResult.SessionState))
                     {
                         Logger.LogInformation("Updating session state for session {sessionId} with more data", sessionId);
                         replaced = existingResult.SessionState;
