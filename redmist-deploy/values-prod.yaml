@@ -45,6 +45,14 @@ redmist-event-management:
       prometheusServerAddress: http://prometheus-kube-prometheus-prometheus.monitoring:9090
       cooldownPeriod: 300
       podsWhenActive: 2
+  # 512Mi was OOMKilled mid-race on 2026-12-04; the pods idle at 330-400Mi.
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "300Mi"
+    limits:
+      cpu: "250m"
+      memory: "1Gi"
   serviceMonitor:
     enabled: true
 
