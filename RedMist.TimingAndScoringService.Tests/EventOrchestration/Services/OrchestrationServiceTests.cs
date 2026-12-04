@@ -582,6 +582,141 @@ public class OrchestrationServiceTests
     }
 
     [TestMethod]
+    public async Task DisposeEventAsync_EventZero_DeletesNoJobs()
+    {
+        var svc = CreateService();
+
+        await svc.DisposeEventAsync(new RelayConnectionEventEntry { EventId = 0, OrganizationId = 7 },
+            k8s.Object, Namespace, JobList(NewJob("tst-evt-0-logger", 0, 0), NewJob("tst-evt-10-logger", 0, 0)), CancellationToken.None);
+
+        Assert.IsEmpty(k8s.DeletedJobs);
+        cache.Verify(x => x.HashDeleteAsync(
+            new RedisKey(Consts.RELAY_EVENT_CONNECTIONS),
+            new RedisValue(string.Format(Consts.RELAY_HEARTBEAT, 0)),
+            It.IsAny<CommandFlags>()), Times.Once);
+    }
+
+    #region Stale relay entries
+
+    private static readonly DateTime SweepNow = new(2026, 12, 4, 22, 0, 0, DateTimeKind.Utc);
+
+    private static HashEntry Heartbeat(int eventId, DateTime at) =>
+        new(string.Format(Consts.RELAY_HEARTBEAT, eventId),
+            JsonSerializer.Serialize(new RelayConnectionEventEntry { EventId = eventId, ConnectionId = "c", OrganizationId = 1, Timestamp = at }));
+
+    private static HashEntry Connection(string connectionId, DateTime connected, DateTime? lastHeartbeat) =>
+        new(string.Format(Consts.RELAY_CONNECTION, connectionId),
+            JsonSerializer.Serialize(new RelayConnectionStatus
+            {
+                ConnectionId = connectionId,
+                ClientId = "relay-client",
+                ConnectedTimestamp = connected,
+                LastHeartbeat = lastHeartbeat,
+            }));
+
+    /// <summary>
+    /// A relay left pointed at an event that was purged, archived, or never chosen (event 0) is left
+    /// out of the current events, so the normal expiry never reaches its heartbeat.
+    /// </summary>
+    [TestMethod]
+    public void FindStrandedHeartbeats_StaleHeartbeatForAnEventNotCurrent_IsStranded()
+    {
+        var entries = new[]
+        {
+            Heartbeat(495, SweepNow.AddDays(-40)),
+            Heartbeat(0, SweepNow.AddMinutes(-11)),
+            Connection("c", SweepNow.AddDays(-30), null),
+        };
+
+        var stranded = OrchestrationService.FindStrandedHeartbeats(entries, new HashSet<int>(), SweepNow);
+
+        CollectionAssert.AreEquivalent(new[] { 495, 0 }, stranded.Select(s => s.EventId).ToArray());
+    }
+
+    /// <summary>An archived event a relay is still sending to is exactly what the operations page is for.</summary>
+    [TestMethod]
+    public void FindStrandedHeartbeats_FreshHeartbeatForAnEventNotCurrent_IsLeftAlone()
+    {
+        var entries = new[] { Heartbeat(537, SweepNow.AddMinutes(-9)) };
+
+        Assert.IsEmpty(OrchestrationService.FindStrandedHeartbeats(entries, new HashSet<int>(), SweepNow));
+    }
+
+    /// <summary>A current event expires through the normal path, which must not see it twice.</summary>
+    [TestMethod]
+    public void FindStrandedHeartbeats_StaleHeartbeatForACurrentEvent_IsLeftToTheNormalExpiry()
+    {
+        var entries = new[] { Heartbeat(574, SweepNow.AddHours(-1)) };
+
+        Assert.IsEmpty(OrchestrationService.FindStrandedHeartbeats(entries, new HashSet<int> { 574 }, SweepNow));
+    }
+
+    [TestMethod]
+    public void FindStrandedHeartbeats_UnreadableOrMismatchedEntries_AreSkipped()
+    {
+        var mismatched = new HashEntry(string.Format(Consts.RELAY_HEARTBEAT, 1),
+            JsonSerializer.Serialize(new RelayConnectionEventEntry { EventId = 2, Timestamp = SweepNow.AddDays(-1) }));
+        var entries = new[] { new HashEntry(string.Format(Consts.RELAY_HEARTBEAT, 3), "not json"), mismatched };
+
+        Assert.IsEmpty(OrchestrationService.FindStrandedHeartbeats(entries, new HashSet<int>(), SweepNow));
+    }
+
+    [TestMethod]
+    public void FindStaleRelayConnections_PicksDeadAndUnreadableRecordsOnly()
+    {
+        var entries = new[]
+        {
+            Connection("live", SweepNow.AddHours(-30), SweepNow.AddSeconds(-5)),
+            Connection("dead", SweepNow.AddHours(-2), SweepNow.AddMinutes(-11)),
+            Connection("legacy-old", SweepNow.AddHours(-800), null),
+            Connection("legacy-recent", SweepNow.AddHours(-71), null),
+            new HashEntry(string.Format(Consts.RELAY_CONNECTION, "bad"), "not json"),
+            Heartbeat(574, SweepNow.AddDays(-1)),
+        };
+
+        var stale = OrchestrationService.FindStaleRelayConnections(entries, SweepNow);
+
+        CollectionAssert.AreEquivalent(
+            new[]
+            {
+                string.Format(Consts.RELAY_CONNECTION, "dead"),
+                string.Format(Consts.RELAY_CONNECTION, "legacy-old"),
+                string.Format(Consts.RELAY_CONNECTION, "bad"),
+            },
+            stale.Select(s => s.ToString()).ToArray());
+    }
+
+    [TestMethod]
+    public async Task RemoveStaleRelayConnectionsAsync_DeletesTheStaleFieldsInOneCall()
+    {
+        var svc = CreateService();
+        var entries = new[]
+        {
+            Connection("live", SweepNow.AddHours(-1), SweepNow.AddSeconds(-5)),
+            Connection("dead", SweepNow.AddHours(-800), null),
+        };
+
+        await svc.RemoveStaleRelayConnectionsAsync(entries, SweepNow);
+
+        cache.Verify(x => x.HashDeleteAsync(
+            new RedisKey(Consts.RELAY_EVENT_CONNECTIONS),
+            It.Is<RedisValue[]>(v => v.Length == 1 && v[0] == string.Format(Consts.RELAY_CONNECTION, "dead")),
+            It.IsAny<CommandFlags>()), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task RemoveStaleRelayConnectionsAsync_NothingStale_DeletesNothing()
+    {
+        var svc = CreateService();
+
+        await svc.RemoveStaleRelayConnectionsAsync([Connection("live", SweepNow.AddHours(-1), SweepNow)], SweepNow);
+
+        cache.Verify(x => x.HashDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue[]>(), It.IsAny<CommandFlags>()), Times.Never);
+    }
+
+    #endregion
+
+    [TestMethod]
     public async Task DisposeEventAsync_JobDeleteFails_StillClearsTheCacheEntries()
     {
         var svc = CreateService();

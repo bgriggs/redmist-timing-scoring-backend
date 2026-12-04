@@ -168,8 +168,19 @@ public class OrchestrationService : BackgroundService
                 // Scale Redis replicas based on whether any live event is active
                 await EnsureRedisReplicasAsync(client, currentNamespace, currentEvents.Count, stoppingToken);
 
-                // Check for expired events
-                var expiredEvents = currentEvents.Where(e => e.Timestamp < DateTime.UtcNow - eventTimeout).ToList();
+                // Check for expired events. The current events leave out heartbeats for events that are
+                // archived or no longer in the database at all, so those are found separately - otherwise
+                // nothing would ever tear them down and they would show as active forever.
+                var relayEntries = await ReadRelayEntriesAsync();
+                var now = DateTime.UtcNow;
+                var strandedEvents = FindStrandedHeartbeats(relayEntries, currentEvents.Select(e => e.EventId).ToHashSet(), now);
+                var expiredEvents = currentEvents.Where(e => e.Timestamp < now - eventTimeout)
+                    .Concat(strandedEvents)
+                    .ToList();
+
+                // Connection records left behind by a relay API process that was killed outright
+                await RemoveStaleRelayConnectionsAsync(relayEntries, now);
+
                 if (expiredEvents.Count > 0)
                 {
                     Logger.LogInformation("Found {expiredCount} expired events", expiredEvents.Count);
@@ -340,6 +351,151 @@ public class OrchestrationService : BackgroundService
         !liveEventIds.Any(id => jobName.Contains(EventJobKey(id)));
 
     /// <summary>
+    /// How long a connection record that has never been stamped with a heartbeat is kept.
+    /// </summary>
+    /// <remarks>
+    /// Records written before heartbeats were stamped on them carry none, and neither does a
+    /// connection whose relay has not sent its first heartbeat yet. Long enough that a relay connected
+    /// through a multi-day event to a relay API process still on the old version, should this roll out
+    /// before relay API does, is not taken off the operations page; that process's restart reconnects
+    /// it with a new record anyway.
+    /// </remarks>
+    internal static readonly TimeSpan UnstampedConnectionMaxAge = TimeSpan.FromHours(72);
+
+    private static readonly string HeartbeatFieldPrefix = string.Format(Consts.RELAY_HEARTBEAT, string.Empty);
+    private static readonly string ConnectionFieldPrefix = string.Format(Consts.RELAY_CONNECTION, string.Empty);
+
+    /// <summary>
+    /// Every field of the relay connection hash, or none when Redis cannot be read.
+    /// </summary>
+    private async Task<HashEntry[]> ReadRelayEntriesAsync()
+    {
+        try
+        {
+            return await cacheMux.GetDatabase().HashGetAllAsync(Consts.RELAY_EVENT_CONNECTIONS);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to read relay connections for the stale entry sweep");
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// The heartbeats that stopped more than the event timeout ago for events the current events
+    /// leave out: archived events, events no longer in the database, and relays with no event chosen.
+    /// </summary>
+    /// <remarks>
+    /// The current events are what the expiry check normally runs over, and they exclude these, so
+    /// before this nothing ever removed them: a relay left pointed at an event that was later purged
+    /// kept that event on the operations page indefinitely. Only stale heartbeats are returned, so an
+    /// archived event a relay is still sending to stays visible, which is what that page is for.
+    /// </remarks>
+    internal static List<RelayConnectionEventEntry> FindStrandedHeartbeats(IEnumerable<HashEntry> entries,
+        IReadOnlySet<int> currentEventIds, DateTime utcNow)
+    {
+        var stranded = new List<RelayConnectionEventEntry>();
+        foreach (var entry in entries)
+        {
+            if (!entry.Name.ToString().StartsWith(HeartbeatFieldPrefix, StringComparison.Ordinal) || entry.Value.IsNullOrEmpty)
+            {
+                continue;
+            }
+
+            RelayConnectionEventEntry? heartbeat;
+            try
+            {
+                heartbeat = JsonSerializer.Deserialize<RelayConnectionEventEntry>(entry.Value.ToString());
+            }
+            catch (JsonException)
+            {
+                continue;
+            }
+
+            // The field name is what has to be deleted, and it is built from the event id, so an entry
+            // whose id disagrees with its field name could never be removed through it.
+            if (heartbeat == null || entry.Name != string.Format(Consts.RELAY_HEARTBEAT, heartbeat.EventId))
+            {
+                continue;
+            }
+
+            if (!currentEventIds.Contains(heartbeat.EventId) && heartbeat.Timestamp < utcNow - eventTimeout)
+            {
+                stranded.Add(heartbeat);
+            }
+        }
+        return stranded;
+    }
+
+    /// <summary>
+    /// The connection records whose relay stopped heartbeating more than the event timeout ago, or
+    /// that were never stamped and are older than <see cref="UnstampedConnectionMaxAge"/>.
+    /// </summary>
+    /// <remarks>
+    /// Only <c>RelayHub.OnDisconnectedAsync</c> removes a connection record, so a relay API process
+    /// killed outright leaves every connection it served in the hash, shown on the operations page as
+    /// connected for hundreds of hours. A live relay heartbeats every few seconds and its hub stamps
+    /// that on the record, so a record not stamped in ten minutes has nobody behind it.
+    /// </remarks>
+    internal static List<RedisValue> FindStaleRelayConnections(IEnumerable<HashEntry> entries, DateTime utcNow)
+    {
+        var stale = new List<RedisValue>();
+        foreach (var entry in entries)
+        {
+            if (!entry.Name.ToString().StartsWith(ConnectionFieldPrefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            RelayConnectionStatus? connection = null;
+            if (!entry.Value.IsNullOrEmpty)
+            {
+                try
+                {
+                    connection = JsonSerializer.Deserialize<RelayConnectionStatus>(entry.Value.ToString());
+                }
+                catch (JsonException)
+                {
+                }
+            }
+
+            // An unreadable record says nothing about a connection, and a live one rewrites it on its
+            // next heartbeat, so removing it costs nothing.
+            var isStale = connection == null
+                || (connection.LastHeartbeat is { } lastHeartbeat
+                    ? lastHeartbeat < utcNow - eventTimeout
+                    : connection.ConnectedTimestamp < utcNow - UnstampedConnectionMaxAge);
+            if (isStale)
+            {
+                stale.Add(entry.Name);
+            }
+        }
+        return stale;
+    }
+
+    /// <summary>
+    /// Removes the connection records <see cref="FindStaleRelayConnections"/> picks out.
+    /// </summary>
+    internal async Task RemoveStaleRelayConnectionsAsync(IEnumerable<HashEntry> entries, DateTime utcNow)
+    {
+        var stale = FindStaleRelayConnections(entries, utcNow);
+        if (stale.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await cacheMux.GetDatabase().HashDeleteAsync(Consts.RELAY_EVENT_CONNECTIONS, [.. stale]);
+            Logger.LogInformation("Removed {count} stale relay connection records: {fields}", stale.Count, string.Join(", ", stale));
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to remove stale relay connection records");
+        }
+    }
+
+    /// <summary>
     /// Cleans up expired events and their associated jobs.
     /// </summary>
     internal async Task DisposeEventAsync(RelayConnectionEventEntry eventEntry, IKubernetes client, string ns, V1JobList jobs, CancellationToken stoppingToken)
@@ -355,7 +511,8 @@ public class OrchestrationService : BackgroundService
         var eventKey = EventJobKey(eventEntry.EventId);
         var deleteOptions = new V1DeleteOptions { PropagationPolicy = "Foreground" };
 
-        foreach (var job in jobs.Items)
+        // A relay with no event chosen heartbeats event 0, which has no jobs to look for.
+        foreach (var job in eventEntry.EventId > 0 ? jobs.Items : [])
         {
             if (job.Metadata.Name.Contains(eventKey, StringComparison.OrdinalIgnoreCase))
             {

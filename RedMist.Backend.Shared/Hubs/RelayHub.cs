@@ -141,8 +141,58 @@ public class RelayHub : Hub
         await cache.StreamAddAsync(streamId, Consts.RELAY_HEARTBEAT_TYPE, entryJson,
             maxLength: Consts.EVENT_PROCESSOR_LOGGING_STREAM_MAX_LENGTH, useApproximateMaxLength: true);
 
+        await StampConnectionHeartbeatAsync(cache, clientId, entry.Timestamp);
+
         // Once per call, and so once for SendHeartbeatV2 too, which comes through here.
         CountMessages(eventId, RelayMessageTypes.Heartbeat);
+    }
+
+    /// <summary>
+    /// Records on this connection's record that its relay is still heartbeating, so the orchestrator
+    /// can sweep the records of connections nobody is serving any more.
+    /// </summary>
+    /// <remarks>
+    /// A missing record is recreated: OnConnectedAsync may have failed to write it, or it was swept
+    /// while Redis was unreachable, and without it the relay would vanish from the operations page
+    /// while still connected. Never throws - the heartbeat itself is already recorded, and a relay
+    /// whose hub call faults tears down its connection.
+    /// </remarks>
+    private async Task StampConnectionHeartbeatAsync(IDatabase cache, string clientId, DateTime now)
+    {
+        // A call still running when its connection dropped would write the record back after the
+        // disconnect removed it. The orchestrator would sweep it, but there is no reason to make it.
+        if (Context.ConnectionAborted.IsCancellationRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            var fieldKey = string.Format(Consts.RELAY_CONNECTION, Context.ConnectionId);
+            var json = await cache.HashGetAsync(Consts.RELAY_EVENT_CONNECTIONS, fieldKey);
+            RelayConnectionStatus? conn = null;
+            if (!json.IsNullOrEmpty)
+            {
+                try
+                {
+                    conn = JsonSerializer.Deserialize<RelayConnectionStatus>(json.ToString());
+                }
+                catch (JsonException)
+                {
+                    // Rewritten below, which is the fix for an unreadable record.
+                }
+            }
+
+            // A recreated record starts its connect time now: the original is gone with the record, so
+            // the operations page understates how long this relay has been connected.
+            conn ??= new RelayConnectionStatus { ClientId = clientId, ConnectionId = Context.ConnectionId, ConnectedTimestamp = now };
+            conn.LastHeartbeat = now;
+            await cache.HashSetAsync(Consts.RELAY_EVENT_CONNECTIONS, fieldKey, JsonSerializer.Serialize(conn));
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to stamp the heartbeat on relay connection {ConnectionId}", Context.ConnectionId);
+        }
     }
 
     public async Task<RelayTelemetry> SendHeartbeatV2(int eventId, string relayVersion)
