@@ -358,6 +358,48 @@ public class RelayHubTests
         Assert.AreEqual(Consts.RELAY_HEARTBEAT_TYPE, logWrite.Field);
     }
 
+    /// <summary>
+    /// The orchestrator sweeps connection records that stop being stamped, which is how the records of
+    /// a killed relay API process are cleared. A live relay must keep its record stamped.
+    /// </summary>
+    [TestMethod]
+    public async Task SendHeartbeat_StampsTheConnectionRecordAndKeepsItsConnectTime()
+    {
+        await SeedOrganizationAsync();
+        var hub = CreateHub();
+        await hub.OnConnectedAsync();
+        var field = string.Format(Consts.RELAY_CONNECTION, connectionId);
+        var connected = JsonSerializer.Deserialize<RelayConnectionStatus>(redis.GetHashValue(Consts.RELAY_EVENT_CONNECTIONS, field)!)!;
+        Assert.IsNull(connected.LastHeartbeat);
+
+        await hub.SendHeartbeat(NewEventId(), "3.1.4");
+
+        var stamped = JsonSerializer.Deserialize<RelayConnectionStatus>(redis.GetHashValue(Consts.RELAY_EVENT_CONNECTIONS, field)!)!;
+        Assert.IsNotNull(stamped.LastHeartbeat);
+        Assert.AreEqual(connected.ConnectedTimestamp, stamped.ConnectedTimestamp);
+        Assert.AreEqual(ClientId, stamped.ClientId);
+    }
+
+    /// <summary>
+    /// A record that is missing - never written, or swept - is written again, or the relay would drop
+    /// off the operations page while still connected.
+    /// </summary>
+    [TestMethod]
+    public async Task SendHeartbeat_WithNoConnectionRecord_RecreatesIt()
+    {
+        await SeedOrganizationAsync();
+        var hub = CreateHub();
+
+        await hub.SendHeartbeat(NewEventId(), "3.1.4");
+
+        var json = redis.GetHashValue(Consts.RELAY_EVENT_CONNECTIONS, string.Format(Consts.RELAY_CONNECTION, connectionId));
+        Assert.IsNotNull(json);
+        var entry = JsonSerializer.Deserialize<RelayConnectionStatus>(json)!;
+        Assert.AreEqual(connectionId, entry.ConnectionId);
+        Assert.AreEqual(ClientId, entry.ClientId);
+        Assert.IsNotNull(entry.LastHeartbeat);
+    }
+
     [TestMethod]
     public async Task SendHeartbeatV2_WithNothingCached_ReturnsEmptyTelemetryRatherThanNull()
     {
